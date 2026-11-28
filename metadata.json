@@ -1,0 +1,6 @@
+{
+  "name": "SiComBaT SD - Aplikasi CBT Sekolah Dasar",
+  "description": "Aplikasi Computer Based Test (CBT) Online khusus Sekolah Dasar dengan mode ujian aman anti-kecurangan, dukungan rumus Matematika/IPA, gambar soal, dan pemantauan proktor real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
