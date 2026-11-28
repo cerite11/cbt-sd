@@ -1,5 +1,5 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
-import { ImagePlus, Trash2, X } from 'lucide-react';
+import { ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import type { ClassLevel, Question, QuestionOption, QuestionType } from '../../types/cbt';
 import { apiFetch } from '../../utils/api';
 import { compressImageToDataUrl } from '../../utils/imageCompressor';
@@ -25,6 +25,7 @@ const SD_SUBJECTS = [
 ];
 
 const CLASS_LEVELS: ClassLevel[] = ['Kelas 1', 'Kelas 2', 'Kelas 3', 'Kelas 4', 'Kelas 5', 'Kelas 6'];
+const CHOICE_KEYS = ['A', 'B', 'C', 'D', 'E'];
 
 const QUICK_MATH_SNIPPETS = [
   { label: 'Pecahan a/b', code: '$\\frac{1}{2}$' },
@@ -35,6 +36,32 @@ const QUICK_MATH_SNIPPETS = [
   { label: 'Derajat °', code: '$90^{\\circ}$' },
   { label: 'Luas cm²', code: '$\\text{cm}^2$' },
 ];
+
+function createDefaultChoiceOptions(): QuestionOption[] {
+  return [
+    { key: 'A', text: '' },
+    { key: 'B', text: '' },
+    { key: 'C', text: '' },
+    { key: 'D', text: '' },
+  ];
+}
+
+function createDefaultMatchingPairs(): QuestionOption[] {
+  return [
+    { key: '1', text: '', matchText: '' },
+    { key: '2', text: '', matchText: '' },
+    { key: '3', text: '', matchText: '' },
+  ];
+}
+
+function parseComplexKeys(raw?: string): string[] {
+  if (!raw) return ['A'];
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : ['A'];
+}
 
 export function QuestionEditorModal({
   token,
@@ -50,16 +77,16 @@ export function QuestionEditorModal({
   const [isRtl, setIsRtl] = useState(initialQuestion?.isRtl || false);
   const [points, setPoints] = useState(initialQuestion?.points || 10);
   const [correctAnswer, setCorrectAnswer] = useState(initialQuestion?.correctAnswer || 'A');
+  const [complexCorrectKeys, setComplexCorrectKeys] = useState<string[]>(() =>
+    initialQuestion?.type === 'complex_multiple_choice'
+      ? parseComplexKeys(initialQuestion.correctAnswer)
+      : ['A']
+  );
   const [options, setOptions] = useState<QuestionOption[]>(() => {
     if (initialQuestion?.options && initialQuestion.options.length > 0) {
       return initialQuestion.options;
     }
-    return [
-      { key: 'A', text: '' },
-      { key: 'B', text: '' },
-      { key: 'C', text: '' },
-      { key: 'D', text: '' },
-    ];
+    return createDefaultChoiceOptions();
   });
 
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -68,21 +95,80 @@ export function QuestionEditorModal({
 
   const handleTypeChange = (nextType: QuestionType) => {
     setType(nextType);
+    setError(null);
     if (nextType === 'true_false') {
       setOptions([
         { key: 'A', text: 'Benar' },
         { key: 'B', text: 'Salah' },
       ]);
       setCorrectAnswer('A');
-    } else if (nextType === 'multiple_choice' && options.length < 3) {
-      setOptions([
-        { key: 'A', text: '' },
-        { key: 'B', text: '' },
-        { key: 'C', text: '' },
-        { key: 'D', text: '' },
-      ]);
-      setCorrectAnswer('A');
+    } else if (nextType === 'matching') {
+      const hasMatchingShape = options.length >= 2 && options.every((o) => 'matchText' in o);
+      if (!hasMatchingShape) {
+        setOptions(createDefaultMatchingPairs());
+      } else {
+        setOptions(options.map((o, idx) => ({ ...o, key: String(idx + 1), matchText: o.matchText || '' })));
+      }
+    } else if (nextType === 'multiple_choice' || nextType === 'complex_multiple_choice') {
+      const isCurrentlyChoice =
+        (type === 'multiple_choice' || type === 'complex_multiple_choice') && options.length >= 2;
+      if (!isCurrentlyChoice) {
+        setOptions(createDefaultChoiceOptions());
+      } else {
+        setOptions(options.slice(0, 5).map((o, idx) => ({ key: CHOICE_KEYS[idx], text: o.text, imageUrl: o.imageUrl })));
+      }
+      if (nextType === 'multiple_choice') {
+        setCorrectAnswer((prev) => (CHOICE_KEYS.includes(prev) ? prev : complexCorrectKeys[0] || 'A'));
+      } else {
+        setComplexCorrectKeys((prev) => (prev.length > 0 ? prev : [correctAnswer || 'A']));
+      }
     }
+  };
+
+  const handleAddChoiceOption = () => {
+    if (options.length >= CHOICE_KEYS.length) return;
+    const nextKey = CHOICE_KEYS[options.length];
+    setOptions([...options, { key: nextKey, text: '' }]);
+  };
+
+  const handleRemoveChoiceOption = (removeIdx: number) => {
+    if (options.length <= 2) return;
+    const removedKey = options[removeIdx].key;
+    const next = options
+      .filter((_, idx) => idx !== removeIdx)
+      .map((opt, idx) => ({ ...opt, key: CHOICE_KEYS[idx] }));
+    setOptions(next);
+
+    if (type === 'multiple_choice') {
+      if (correctAnswer === removedKey || !next.some((o) => o.key === correctAnswer)) {
+        setCorrectAnswer(next[0].key);
+      }
+    } else if (type === 'complex_multiple_choice') {
+      const remaining = complexCorrectKeys.filter((k) => k !== removedKey && next.some((o) => o.key === k));
+      setComplexCorrectKeys(remaining.length > 0 ? remaining : [next[0].key]);
+    }
+  };
+
+  const handleAddMatchingPair = () => {
+    if (options.length >= 6) return;
+    setOptions([...options, { key: String(options.length + 1), text: '', matchText: '' }]);
+  };
+
+  const handleRemoveMatchingPair = (removeIdx: number) => {
+    if (options.length <= 2) return;
+    const next = options
+      .filter((_, idx) => idx !== removeIdx)
+      .map((opt, idx) => ({ ...opt, key: String(idx + 1) }));
+    setOptions(next);
+  };
+
+  const toggleComplexKey = (key: string) => {
+    setComplexCorrectKeys((prev) => {
+      if (prev.includes(key)) {
+        return prev.filter((k) => k !== key);
+      }
+      return [...prev, key].sort();
+    });
   };
 
   const handleImageUpload = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -113,49 +199,81 @@ export function QuestionEditorModal({
       return;
     }
 
-    const payloadOptions =
-      type === 'essay'
-        ? []
-        : options.filter((o) => o.text.trim() !== '' || o.imageUrl);
+    let payloadOptions: QuestionOption[] = [];
+    let payloadCorrectAnswer = correctAnswer;
 
-    if (type !== 'essay' && payloadOptions.length < 2) {
-      setError('Minimal harus ada 2 pilihan jawaban yang terisi.');
-      return;
+    if (type === 'essay') {
+      payloadOptions = [];
+      payloadCorrectAnswer = '';
+    } else if (type === 'matching') {
+      const filledPairs = options
+        .filter((o) => o.text.trim() !== '' && (o.matchText || '').trim() !== '')
+        .map((o, idx) => ({
+          key: String(idx + 1),
+          text: o.text.trim(),
+          matchText: (o.matchText || '').trim(),
+        }));
+      if (filledPairs.length < 2) {
+        setError('Soal menjodohkan minimal harus memiliki 2 pasangan pernyataan kiri dan jawaban kanan.');
+        return;
+      }
+      payloadOptions = filledPairs;
+      payloadCorrectAnswer = JSON.stringify(
+        Object.fromEntries(filledPairs.map((p) => [p.key, p.matchText]))
+      );
+    } else if (type === 'complex_multiple_choice') {
+      const filled = options
+        .filter((o) => o.text.trim() !== '' || o.imageUrl)
+        .map((o, idx) => ({ ...o, key: CHOICE_KEYS[idx] }));
+      if (filled.length < 2) {
+        setError('Minimal harus ada 2 pilihan jawaban yang terisi.');
+        return;
+      }
+      const validKeys = new Set(filled.map((o) => o.key));
+      const chosenCorrect = complexCorrectKeys.filter((k) => validKeys.has(k)).sort();
+      if (chosenCorrect.length === 0) {
+        setError('Pilih minimal 1 kunci jawaban benar pada Pilihan Ganda Kompleks.');
+        return;
+      }
+      payloadOptions = filled;
+      payloadCorrectAnswer = chosenCorrect.join(',');
+    } else {
+      const filled = options
+        .filter((o) => o.text.trim() !== '' || o.imageUrl)
+        .map((o, idx) => ({ ...o, key: CHOICE_KEYS[idx] }));
+      if (filled.length < 2) {
+        setError('Minimal harus ada 2 pilihan jawaban yang terisi.');
+        return;
+      }
+      const fallbackKey = filled[0].key;
+      payloadOptions = filled;
+      payloadCorrectAnswer = filled.some((o) => o.key === correctAnswer) ? correctAnswer : fallbackKey;
     }
 
     setSaving(true);
     try {
+      const bodyPayload = {
+        subject,
+        classLevel,
+        type,
+        prompt,
+        imageUrl,
+        isRtl,
+        options: payloadOptions,
+        correctAnswer: payloadCorrectAnswer,
+        points,
+      };
       if (initialQuestion) {
         await apiFetch(`/api/admin/questions/${initialQuestion.id}`, {
           method: 'PUT',
           token,
-          body: {
-            subject,
-            classLevel,
-            type,
-            prompt,
-            imageUrl,
-            isRtl,
-            options: payloadOptions,
-            correctAnswer,
-            points,
-          },
+          body: bodyPayload,
         });
       } else {
         await apiFetch('/api/admin/questions', {
           method: 'POST',
           token,
-          body: {
-            subject,
-            classLevel,
-            type,
-            prompt,
-            imageUrl,
-            isRtl,
-            options: payloadOptions,
-            correctAnswer,
-            points,
-          },
+          body: bodyPayload,
         });
       }
       onSaved();
@@ -228,7 +346,9 @@ export function QuestionEditorModal({
                 onChange={(e) => handleTypeChange(e.target.value as QuestionType)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
-                <option value="multiple_choice">Pilihan Ganda (A–D)</option>
+                <option value="multiple_choice">Pilihan Ganda (A–E)</option>
+                <option value="complex_multiple_choice">Pilihan Ganda Kompleks</option>
+                <option value="matching">Menjodohkan</option>
                 <option value="true_false">Benar / Salah</option>
                 <option value="essay">Esai / Uraian</option>
               </select>
@@ -284,7 +404,13 @@ export function QuestionEditorModal({
                 dir={isRtl ? 'rtl' : 'ltr'}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Contoh: Hasil dari $\frac{1}{2} + \frac{1}{4}$ adalah ..."
+                placeholder={
+                  type === 'matching'
+                    ? 'Contoh: Jodohkan nama bangun datar di sebelah kiri dengan sifatnya di sebelah kanan!'
+                    : type === 'complex_multiple_choice'
+                    ? 'Contoh: Pilihlah 2 atau lebih pernyataan yang benar tentang sifat air!'
+                    : 'Contoh: Hasil dari $\\frac{1}{2} + \\frac{1}{4}$ adalah ...'
+                }
                 className="w-full rounded-lg border border-slate-300 p-3 text-sm focus:border-sky-600 focus:outline-none"
               />
             </div>
@@ -340,39 +466,162 @@ export function QuestionEditorModal({
             )}
           </div>
 
-          {/* Options Editor */}
-          {type !== 'essay' && (
+          {/* Options Editor: Multiple Choice (A-E), Complex Multiple Choice, True/False */}
+          {(type === 'multiple_choice' || type === 'complex_multiple_choice' || type === 'true_false') && (
             <div className="space-y-3">
-              <div className="text-xs font-bold text-slate-800">
-                Pilihan Jawaban &amp; Kunci Jawaban Benar
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-800">
+                    {type === 'complex_multiple_choice'
+                      ? 'Pilihan Jawaban (A–E) & Centang Semua Jawaban Benar'
+                      : 'Pilihan Jawaban & Kunci Jawaban Benar'}
+                  </div>
+                  {type === 'complex_multiple_choice' && (
+                    <div className="text-[11px] text-sky-700">
+                      Siswa dapat memilih lebih dari 1 jawaban. Centang kotak di sebelah kiri opsi yang benar.
+                    </div>
+                  )}
+                </div>
+
+                {type !== 'true_false' && options.length < CHOICE_KEYS.length && (
+                  <button
+                    type="button"
+                    onClick={handleAddChoiceOption}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Tambah Pilihan {CHOICE_KEYS[options.length]}
+                  </button>
+                )}
               </div>
+
+              <div className="space-y-2.5">
+                {options.map((opt, idx) => {
+                  const isChecked =
+                    type === 'complex_multiple_choice'
+                      ? complexCorrectKeys.includes(opt.key)
+                      : correctAnswer === opt.key;
+                  return (
+                    <div key={opt.key} className="flex items-center gap-3">
+                      <label className="flex items-center gap-1.5 shrink-0 cursor-pointer">
+                        {type === 'complex_multiple_choice' ? (
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleComplexKey(opt.key)}
+                            className="h-4 w-4 rounded text-emerald-600"
+                          />
+                        ) : (
+                          <input
+                            type="radio"
+                            name="correctAnswer"
+                            checked={isChecked}
+                            onChange={() => setCorrectAnswer(opt.key)}
+                            className="h-4 w-4 text-emerald-600"
+                          />
+                        )}
+                        <span className="w-6 text-center font-mono-tabular text-xs font-bold text-slate-700">
+                          {opt.key}
+                        </span>
+                      </label>
+                      <input
+                        type="text"
+                        value={opt.text}
+                        disabled={type === 'true_false'}
+                        onChange={(e) => {
+                          const next = [...options];
+                          next[idx] = { ...next[idx], text: e.target.value };
+                          setOptions(next);
+                        }}
+                        placeholder={`Isi jawaban ${opt.key} (mendukung rumus $...$)`}
+                        className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
+                      />
+                      {type !== 'true_false' && options.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveChoiceOption(idx)}
+                          title={`Hapus pilihan ${opt.key}`}
+                          className="rounded-lg border border-rose-200 p-2 text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Matching Pairs Editor */}
+          {type === 'matching' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-800">
+                    Pasangan Menjodohkan (Pernyataan Kiri ↔ Jawaban Kanan)
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Masukkan pasangan yang benar pada tiap baris. Saat ujian, pilihan kanan akan diacak otomatis.
+                  </div>
+                </div>
+                {options.length < 6 && (
+                  <button
+                    type="button"
+                    onClick={handleAddMatchingPair}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Tambah Pasangan
+                  </button>
+                )}
+              </div>
+
               <div className="space-y-2.5">
                 {options.map((opt, idx) => (
-                  <div key={opt.key} className="flex items-center gap-3">
-                    <label className="flex items-center gap-1.5 shrink-0 cursor-pointer">
+                  <div key={opt.key} className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+                    <div className="sm:col-span-1 font-mono-tabular text-xs font-bold text-slate-600 text-center">
+                      #{idx + 1}
+                    </div>
+                    <div className="sm:col-span-5">
                       <input
-                        type="radio"
-                        name="correctAnswer"
-                        checked={correctAnswer === opt.key}
-                        onChange={() => setCorrectAnswer(opt.key)}
-                        className="h-4 w-4 text-emerald-600"
+                        type="text"
+                        value={opt.text}
+                        onChange={(e) => {
+                          const next = [...options];
+                          next[idx] = { ...next[idx], text: e.target.value };
+                          setOptions(next);
+                        }}
+                        placeholder={`Pernyataan Kiri ${idx + 1} (mendukung $...$)`}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                       />
-                      <span className="w-6 text-center font-mono-tabular text-xs font-bold text-slate-700">
-                        {opt.key}
-                      </span>
-                    </label>
-                    <input
-                      type="text"
-                      value={opt.text}
-                      disabled={type === 'true_false'}
-                      onChange={(e) => {
-                        const next = [...options];
-                        next[idx] = { ...next[idx], text: e.target.value };
-                        setOptions(next);
-                      }}
-                      placeholder={`Isi jawaban ${opt.key} (mendukung rumus $...$)`}
-                      className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
-                    />
+                    </div>
+                    <div className="sm:col-span-1 text-center text-xs font-bold text-sky-700">↔</div>
+                    <div className="sm:col-span-4">
+                      <input
+                        type="text"
+                        value={opt.matchText || ''}
+                        onChange={(e) => {
+                          const next = [...options];
+                          next[idx] = { ...next[idx], matchText: e.target.value };
+                          setOptions(next);
+                        }}
+                        placeholder={`Pasangan Benar ${idx + 1}`}
+                        className="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div className="sm:col-span-1 flex justify-end">
+                      {options.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveMatchingPair(idx)}
+                          title="Hapus pasangan"
+                          className="rounded-lg border border-rose-200 bg-white p-2 text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>

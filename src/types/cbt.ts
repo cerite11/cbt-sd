@@ -11,9 +11,28 @@ export type ClassLevel =
   | 'Kelas 5'
   | 'Kelas 6';
 
-export type QuestionType = 'multiple_choice' | 'true_false' | 'essay';
+export type QuestionType =
+  | 'multiple_choice'
+  | 'complex_multiple_choice'
+  | 'matching'
+  | 'true_false'
+  | 'essay';
 
 export type UserRole = 'student' | 'admin';
+
+export type TeacherRoleType = 'Wali Kelas' | 'Guru Mapel' | 'Guru Kelas & Mapel';
+
+export type TeacherClassScope = ClassLevel | 'Semua Kelas';
+
+export interface TeacherProfile {
+  id: string;
+  nip: string;
+  name: string;
+  roleType: TeacherRoleType;
+  classLevel: TeacherClassScope;
+  subject: string;
+  createdAt: string;
+}
 
 export interface StudentProfile {
   id: string;
@@ -22,6 +41,7 @@ export interface StudentProfile {
   classLevel: ClassLevel;
   faseGroup: GradeGroup;
   schoolName: string;
+  homeroomTeacher?: string;
   createdAt: string;
 }
 
@@ -37,6 +57,12 @@ export interface QuestionOption {
   key: string;
   text: string;
   imageUrl?: string | null;
+  matchText?: string;
+}
+
+export interface QuestionMatchOption {
+  key: string;
+  text: string;
 }
 
 export interface Question {
@@ -48,6 +74,7 @@ export interface Question {
   imageUrl?: string | null;
   isRtl: boolean;
   options: QuestionOption[];
+  matchOptions?: QuestionMatchOption[];
   correctAnswer?: string;
   points: number;
   createdAt: string;
@@ -132,6 +159,7 @@ export interface ExamResultSummary {
   examTitle: string;
   subject: string;
   teacherName: string;
+  homeroomTeacher?: string;
   studentName: string;
   nisn: string;
   classLevel: string;

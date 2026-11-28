@@ -477,6 +477,12 @@ export function StudentPortal({ auth, onStartExamWorkspace, onLogout }: StudentP
                       <span className="text-slate-500">Jenjang</span>
                       <span className="col-span-2 text-slate-900">{student.faseGroup}</span>
                     </div>
+                    {student.homeroomTeacher && (
+                      <div className="grid grid-cols-3 py-2.5">
+                        <span className="text-slate-500">Wali Kelas</span>
+                        <span className="col-span-2 font-medium text-slate-900">{student.homeroomTeacher}</span>
+                      </div>
+                    )}
                   </div>
                 </section>
 
@@ -831,6 +837,16 @@ export function StudentPortal({ auth, onStartExamWorkspace, onLogout }: StudentP
                 <span className="text-slate-500">Mata Pelajaran</span>
                 <span className="text-slate-900">{resultSummary.subject}</span>
               </div>
+              <div className="flex justify-between py-2">
+                <span className="text-slate-500">Guru Pengampu</span>
+                <span className="text-slate-900">{resultSummary.teacherName}</span>
+              </div>
+              {resultSummary.homeroomTeacher && (
+                <div className="flex justify-between py-2">
+                  <span className="text-slate-500">Wali Kelas</span>
+                  <span className="text-slate-900">{resultSummary.homeroomTeacher}</span>
+                </div>
+              )}
               <div className="flex justify-between py-2">
                 <span className="text-slate-500">Soal Dijawab</span>
                 <span className="font-mono-tabular text-slate-900">

@@ -12,6 +12,7 @@ import {
   verifyPassword,
   type ExamRow,
   type QuestionRow,
+  type TeacherRow,
 } from './server-store.ts';
 
 dotenv.config();
@@ -124,17 +125,65 @@ async function computeSessionScore(
   let correctCount = 0;
 
   for (const q of rows) {
-    maxScore += Number(q.points) || 0;
+    const pts = Number(q.points) || 0;
+    maxScore += pts;
     if (q.type === 'essay') {
       const manual = Number(essayScores[q.id] ?? 0);
-      const bounded = Math.max(0, Math.min(Number(q.points) || 0, manual));
+      const bounded = Math.max(0, Math.min(pts, manual));
       score += bounded;
-      if (bounded >= (Number(q.points) || 0) * 0.7) correctCount += 1;
+      if (bounded >= pts * 0.7) correctCount += 1;
+    } else if (q.type === 'complex_multiple_choice') {
+      const expectedSet = new Set(
+        (q.correct_answer || '')
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      );
+      const chosenSet = new Set(
+        (answers[q.id] || '')
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      );
+      if (
+        expectedSet.size > 0 &&
+        chosenSet.size === expectedSet.size &&
+        [...expectedSet].every((k) => chosenSet.has(k))
+      ) {
+        score += pts;
+        correctCount += 1;
+      }
+    } else if (q.type === 'matching') {
+      const opts = parseJsonField<Array<{ key: string; text: string; matchText?: string }>>(q.options_json, []);
+      const pairs = opts.filter((o) => o.key && typeof o.matchText === 'string' && o.matchText.trim() !== '');
+      let chosenMap: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(answers[q.id] || '{}');
+        if (parsed && typeof parsed === 'object') {
+          chosenMap = parsed as Record<string, string>;
+        }
+      } catch {
+        chosenMap = {};
+      }
+      if (pairs.length > 0) {
+        let matched = 0;
+        for (const p of pairs) {
+          if (typeof chosenMap[p.key] === 'string' && chosenMap[p.key].trim() === p.matchText!.trim()) {
+            matched += 1;
+          }
+        }
+        if (matched > 0) {
+          score += Math.round((matched / pairs.length) * pts * 10) / 10;
+          if (matched === pairs.length) {
+            correctCount += 1;
+          }
+        }
+      }
     } else {
       const chosen = (answers[q.id] || '').trim().toUpperCase();
       const expected = (q.correct_answer || '').trim().toUpperCase();
       if (chosen && chosen === expected) {
-        score += Number(q.points) || 0;
+        score += pts;
         correctCount += 1;
       }
     }
@@ -142,8 +191,82 @@ async function computeSessionScore(
   return { score, maxScore, correctCount };
 }
 
-function formatQuestionRow(row: QuestionRow, includeAnswer: boolean) {
-  const options = parseJsonField<unknown[]>(row.options_json, []);
+function formatTeacherRow(row: TeacherRow) {
+  return {
+    id: row.id,
+    nip: row.nip || '-',
+    name: row.name,
+    roleType: row.role_type,
+    classLevel: row.class_level,
+    subject: row.subject,
+    createdAt: row.created_at,
+  };
+}
+
+function findHomeroomTeacher(teachers: TeacherRow[], classLevel: string): string | undefined {
+  const exact = teachers.find(
+    (t) =>
+      t.class_level === classLevel &&
+      (t.role_type === 'Wali Kelas' || t.role_type === 'Guru Kelas & Mapel')
+  );
+  if (exact) return exact.name;
+  const anyClass = teachers.find((t) => t.class_level === classLevel);
+  return anyClass?.name;
+}
+
+interface FormattedQuestionOption {
+  key: string;
+  text: string;
+  imageUrl?: string | null;
+  matchText?: string;
+}
+
+interface FormattedQuestion {
+  id: string;
+  subject: string;
+  classLevel: string;
+  type: string;
+  prompt: string;
+  imageUrl: string | null;
+  isRtl: boolean;
+  options: FormattedQuestionOption[];
+  matchOptions?: Array<{ key: string; text: string }>;
+  correctAnswer?: string;
+  points: number;
+  createdAt: string;
+}
+
+function formatQuestionRow(row: QuestionRow, includeAnswer: boolean): FormattedQuestion {
+  const rawOptions = parseJsonField<FormattedQuestionOption[]>(row.options_json, []);
+  if (!includeAnswer && row.type === 'matching') {
+    const leftOptions: FormattedQuestionOption[] = rawOptions.map((o) => ({
+      key: o.key,
+      text: o.text,
+      imageUrl: o.imageUrl ?? null,
+    }));
+    const seenRight = new Set<string>();
+    const matchOptions: Array<{ key: string; text: string }> = [];
+    for (const o of rawOptions) {
+      const mText = typeof o.matchText === 'string' ? o.matchText.trim() : '';
+      if (mText && !seenRight.has(mText)) {
+        seenRight.add(mText);
+        matchOptions.push({ key: mText, text: mText });
+      }
+    }
+    return {
+      id: row.id,
+      subject: row.subject,
+      classLevel: row.class_level,
+      type: row.type,
+      prompt: row.prompt,
+      imageUrl: row.image_url,
+      isRtl: Boolean(row.is_rtl),
+      options: leftOptions,
+      matchOptions: seededShuffle(matchOptions, `${row.id}:match`),
+      points: row.points,
+      createdAt: row.created_at,
+    };
+  }
   return {
     id: row.id,
     subject: row.subject,
@@ -152,7 +275,7 @@ function formatQuestionRow(row: QuestionRow, includeAnswer: boolean) {
     prompt: row.prompt,
     imageUrl: row.image_url,
     isRtl: Boolean(row.is_rtl),
-    options,
+    options: rawOptions,
     ...(includeAnswer ? { correctAnswer: row.correct_answer } : {}),
     points: row.points,
     createdAt: row.created_at,
@@ -478,6 +601,8 @@ app.post(
     }
 
     const cfg = await store.getSchoolConfig();
+    const { teachers } = await store.listTeachers();
+    const homeroomTeacher = findHomeroomTeacher(teachers, student.class_level);
     const token = signToken({
       sub: student.id,
       role: 'student',
@@ -495,6 +620,7 @@ app.post(
         classLevel: student.class_level,
         faseGroup: student.fase_group,
         schoolName: cfg.school_name,
+        homeroomTeacher,
         createdAt: student.created_at,
       },
     });
@@ -667,17 +793,27 @@ app.post(
       if (examRow.shuffle_questions) {
         orderedQuestions = seededShuffle(orderedQuestions, `${studentId}:${examId}:q`);
       }
-      if (examRow.shuffle_options) {
-        orderedQuestions = orderedQuestions.map((q) => {
-          if (q.type === 'multiple_choice' && Array.isArray(q.options) && q.options.length > 1) {
-            return {
-              ...q,
-              options: seededShuffle(q.options, `${studentId}:${examId}:${q.id}:opt`),
-            };
-          }
-          return q;
-        });
-      }
+      orderedQuestions = orderedQuestions.map((q) => {
+        let next = q;
+        if (
+          examRow.shuffle_options &&
+          (q.type === 'multiple_choice' || q.type === 'complex_multiple_choice') &&
+          Array.isArray(q.options) &&
+          q.options.length > 1
+        ) {
+          next = {
+            ...next,
+            options: seededShuffle(q.options, `${studentId}:${examId}:${q.id}:opt`),
+          };
+        }
+        if (q.type === 'matching' && 'matchOptions' in q && Array.isArray(q.matchOptions) && q.matchOptions.length > 1) {
+          next = {
+            ...next,
+            matchOptions: seededShuffle(q.matchOptions, `${studentId}:${examId}:${q.id}:match`),
+          };
+        }
+        return next;
+      });
     }
 
     res.json({
@@ -877,12 +1013,15 @@ app.get(
     const essayScores = parseJsonField<Record<string, number>>(sess.essay_scores_json, {});
     const { score, maxScore, correctCount } = await computeSessionScore(questionIds, answers, essayScores);
     const answeredCount = Object.values(answers).filter((v) => typeof v === 'string' && v.trim() !== '').length;
+    const { teachers } = await store.listTeachers();
+    const homeroomTeacher = findHomeroomTeacher(teachers, student.class_level);
 
     res.json({
       sessionId: sess.id,
       examTitle: exam.title,
       subject: exam.subject,
       teacherName: exam.teacher_name,
+      homeroomTeacher,
       studentName: student.name,
       nisn: student.nisn,
       classLevel: student.class_level,
@@ -936,13 +1075,143 @@ app.put(
   })
 );
 
+// Teachers & Wali Kelas CRUD
+app.get(
+  '/api/admin/teachers',
+  requireAdmin,
+  asyncRoute(async (_req, res) => {
+    const { teachers, tableReady } = await store.listTeachers();
+    res.json({
+      teachers: teachers.map(formatTeacherRow),
+      tableReady,
+    });
+  })
+);
+
+app.post(
+  '/api/admin/teachers',
+  requireAdmin,
+  asyncRoute(async (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const nip = typeof req.body?.nip === 'string' && req.body.nip.trim() ? req.body.nip.trim() : '-';
+    const roleType =
+      req.body?.roleType === 'Guru Mapel' || req.body?.roleType === 'Guru Kelas & Mapel'
+        ? req.body.roleType
+        : 'Wali Kelas';
+    const classLevel = typeof req.body?.classLevel === 'string' && req.body.classLevel.trim() ? req.body.classLevel.trim() : 'Kelas 5';
+    const subject =
+      typeof req.body?.subject === 'string' && req.body.subject.trim() ? req.body.subject.trim() : 'Guru Kelas SD';
+
+    if (!name) {
+      res.status(400).json({ error: 'Nama lengkap Guru / Wali Kelas wajib diisi.' });
+      return;
+    }
+
+    const row: TeacherRow = {
+      id: `tch-${crypto.randomUUID()}`,
+      nip,
+      name,
+      role_type: roleType,
+      class_level: classLevel,
+      subject,
+      created_at: new Date().toISOString(),
+    };
+    await store.createTeacher(row);
+    res.status(201).json({ teacher: formatTeacherRow(row) });
+  })
+);
+
+app.post(
+  '/api/admin/teachers/import',
+  requireAdmin,
+  asyncRoute(async (req, res) => {
+    const rows = Array.isArray(req.body?.teachers) ? req.body.teachers : [];
+    if (rows.length === 0) {
+      res.status(400).json({ error: 'Daftar guru kosong.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const prepared: TeacherRow[] = [];
+    for (const r of rows) {
+      const name = typeof r?.name === 'string' ? r.name.trim() : '';
+      if (!name) continue;
+      const nip = typeof r?.nip === 'string' && r.nip.trim() ? r.nip.trim() : '-';
+      const roleType =
+        r?.roleType === 'Guru Mapel' || r?.roleType === 'Guru Kelas & Mapel' ? r.roleType : 'Wali Kelas';
+      const classLevel = typeof r?.classLevel === 'string' && r.classLevel.trim() ? r.classLevel.trim() : 'Kelas 5';
+      const subject = typeof r?.subject === 'string' && r.subject.trim() ? r.subject.trim() : 'Guru Kelas SD';
+      prepared.push({
+        id: `tch-${crypto.randomUUID()}`,
+        nip,
+        name,
+        role_type: roleType,
+        class_level: classLevel,
+        subject,
+        created_at: now,
+      });
+    }
+    if (prepared.length === 0) {
+      res.status(400).json({ error: 'Tidak ada baris guru yang valid untuk diimpor.' });
+      return;
+    }
+    const imported = await store.importTeachers(prepared);
+    res.json({ imported });
+  })
+);
+
+app.put(
+  '/api/admin/teachers/:id',
+  requireAdmin,
+  asyncRoute(async (req, res) => {
+    const id = String(req.params.id);
+    const existing = await store.getTeacherById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : existing.name;
+    const nip = typeof req.body?.nip === 'string' ? req.body.nip.trim() || '-' : existing.nip;
+    const roleType =
+      req.body?.roleType === 'Wali Kelas' ||
+      req.body?.roleType === 'Guru Mapel' ||
+      req.body?.roleType === 'Guru Kelas & Mapel'
+        ? req.body.roleType
+        : existing.role_type;
+    const classLevel =
+      typeof req.body?.classLevel === 'string' && req.body.classLevel.trim()
+        ? req.body.classLevel.trim()
+        : existing.class_level;
+    const subject =
+      typeof req.body?.subject === 'string' && req.body.subject.trim() ? req.body.subject.trim() : existing.subject;
+
+    const updated = await store.updateTeacher(id, {
+      nip,
+      name,
+      role_type: roleType,
+      class_level: classLevel,
+      subject,
+    });
+    res.json({ teacher: updated ? formatTeacherRow(updated) : null });
+  })
+);
+
+app.delete(
+  '/api/admin/teachers/:id',
+  requireAdmin,
+  asyncRoute(async (req, res) => {
+    await store.deleteTeacher(String(req.params.id));
+    res.json({ deleted: true });
+  })
+);
+
 // Students CRUD
 app.get(
   '/api/admin/students',
   requireAdmin,
   asyncRoute(async (_req, res) => {
     const cfg = await store.getSchoolConfig();
-    const rows = await store.listStudents();
+    const [rows, teacherRes] = await Promise.all([store.listStudents(), store.listTeachers()]);
     res.json({
       students: rows.map((r) => ({
         id: r.id,
@@ -951,6 +1220,7 @@ app.get(
         classLevel: r.class_level,
         faseGroup: r.fase_group,
         schoolName: cfg.school_name,
+        homeroomTeacher: findHomeroomTeacher(teacherRes.teachers, r.class_level),
         createdAt: r.created_at,
       })),
     });
@@ -1126,16 +1396,26 @@ app.post(
     for (const q of items) {
       const prompt = typeof q?.prompt === 'string' ? q.prompt.trim() : '';
       if (!prompt) continue;
+      const allowedTypes = new Set([
+        'multiple_choice',
+        'complex_multiple_choice',
+        'matching',
+        'true_false',
+        'essay',
+      ]);
+      const qType = typeof q?.type === 'string' && allowedTypes.has(q.type) ? q.type : 'multiple_choice';
       prepared.push({
         id: `q-${crypto.randomUUID()}`,
         subject: typeof q?.subject === 'string' && q.subject.trim() ? q.subject.trim() : 'Matematika',
         class_level: typeof q?.classLevel === 'string' && q.classLevel.trim() ? q.classLevel.trim() : 'Kelas 5',
-        type: q?.type === 'true_false' || q?.type === 'essay' ? q.type : 'multiple_choice',
+        type: qType,
         prompt,
         options: Array.isArray(q?.options) ? q.options : [],
         correct_answer:
           typeof q?.correctAnswer === 'string' && q.correctAnswer.trim()
-            ? q.correctAnswer.trim().toUpperCase()
+            ? qType === 'matching'
+              ? q.correctAnswer.trim()
+              : q.correctAnswer.trim().toUpperCase()
             : 'A',
         points: Math.max(1, Math.min(100, Number(q?.points) || 10)),
         created_at: now,

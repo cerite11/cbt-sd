@@ -2,15 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calculator,
+  Check,
   ChevronLeft,
   ChevronRight,
   CloudCheck,
   Flag,
+  Link2,
   Lock,
   Maximize,
   Power,
   RefreshCw,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import type { AuthSession, Exam, ExamSession, Question } from '../../types/cbt';
 import { apiFetch } from '../../utils/api';
@@ -33,6 +36,44 @@ interface ExamWorkspaceProps {
 }
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E'];
+
+function parseComplexKeys(saved: string | undefined): string[] {
+  if (!saved) return [];
+  return saved
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+}
+
+function parseMatchingMap(saved: string | undefined): Record<string, string> {
+  if (!saved) return {};
+  try {
+    const parsed = JSON.parse(saved);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'string' && v.trim() !== '') {
+          out[k] = v;
+        }
+      }
+      return out;
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+  return {};
+}
+
+function isQuestionAnswered(q: Question, raw: string | undefined): boolean {
+  if (!raw || raw.trim() === '') return false;
+  if (q.type === 'complex_multiple_choice') {
+    return parseComplexKeys(raw).length > 0;
+  }
+  if (q.type === 'matching') {
+    return Object.keys(parseMatchingMap(raw)).length > 0;
+  }
+  return true;
+}
 
 export function ExamWorkspace({
   auth,
@@ -72,6 +113,7 @@ export function ExamWorkspace({
   });
 
   const [currentIdx, setCurrentIdx] = useState(0);
+  const [activeLeftKey, setActiveLeftKey] = useState<string | null>(null);
   const [fontScale, setFontScale] = useState<'normal' | 'large' | 'xlarge'>('normal');
   const [showCalculator, setShowCalculator] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'saved' | 'saving' | 'offline'>('saved');
@@ -352,9 +394,38 @@ export function ExamWorkspace({
 
   const currentQuestion = questions[currentIdx];
 
+  // Auto-select first unmatched left item when switching to a matching question
+  useEffect(() => {
+    if (!currentQuestion || currentQuestion.type !== 'matching') {
+      setActiveLeftKey(null);
+      return;
+    }
+    const map = parseMatchingMap(answersRef.current[currentQuestion.id]);
+    const firstUnmatched = currentQuestion.options.find((o) => !map[o.key]);
+    setActiveLeftKey(firstUnmatched?.key || currentQuestion.options[0]?.key || null);
+  }, [currentQuestion?.id, currentQuestion?.type, currentQuestion?.options]);
+
   const getVisualAnswerLetter = (q: Question, savedKey: string | undefined) => {
     if (!savedKey) return '-';
     if (q.type === 'essay') return '✓';
+    if (q.type === 'complex_multiple_choice') {
+      const keys = parseComplexKeys(savedKey);
+      if (keys.length === 0) return '-';
+      const letters = keys
+        .map((k) => {
+          const idx = q.options.findIndex((o) => o.key === k);
+          return idx >= 0 ? OPTION_LETTERS[idx] || k : k;
+        })
+        .sort();
+      return letters.length <= 2 ? letters.join(',') : `${letters.length}✓`;
+    }
+    if (q.type === 'matching') {
+      const map = parseMatchingMap(savedKey);
+      const matched = q.options.filter((o) => Boolean(map[o.key])).length;
+      if (matched === 0) return '-';
+      if (matched >= q.options.length) return '✓';
+      return `${matched}/${q.options.length}`;
+    }
     const idx = q.options.findIndex((o) => o.key === savedKey);
     if (idx >= 0) return OPTION_LETTERS[idx] || savedKey;
     return savedKey;
@@ -364,8 +435,7 @@ export function ExamWorkspace({
     let answered = 0;
     let doubtful = 0;
     for (const q of questions) {
-      const hasAns = Boolean(answers[q.id] && answers[q.id].trim() !== '');
-      if (hasAns) answered++;
+      if (isQuestionAnswered(q, answers[q.id])) answered++;
       if (doubtfulIds.includes(q.id)) doubtful++;
     }
     return {
@@ -493,7 +563,7 @@ export function ExamWorkspace({
           <div className="grid grid-cols-5 gap-2">
             {questions.map((q, idx) => {
               const savedKey = answers[q.id];
-              const isAnswered = Boolean(savedKey && savedKey.trim() !== '');
+              const isAnswered = isQuestionAnswered(q, savedKey);
               const isDoubtful = doubtfulIds.includes(q.id);
               const isCurrent = idx === currentIdx;
               const letter = getVisualAnswerLetter(q, savedKey);
@@ -626,6 +696,211 @@ export function ExamWorkspace({
                       className="w-full rounded-xl border border-slate-300 p-4 text-base text-slate-900 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
                     />
                   </div>
+                ) : currentQuestion.type === 'complex_multiple_choice' ? (
+                  <div className="space-y-3">
+                    <div className="rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-900">
+                      Pilihan Ganda Kompleks: Kamu dapat memilih lebih dari satu jawaban yang benar.
+                    </div>
+                    {currentQuestion.options.map((opt, optIdx) => {
+                      const visualLetter = OPTION_LETTERS[optIdx] || opt.key;
+                      const selectedKeys = parseComplexKeys(answers[currentQuestion.id]);
+                      const isSelected = selectedKeys.includes(opt.key.toUpperCase());
+
+                      const toggleComplexOption = () => {
+                        const keyUpper = opt.key.toUpperCase();
+                        const nextKeys = isSelected
+                          ? selectedKeys.filter((k) => k !== keyUpper)
+                          : [...selectedKeys, keyUpper].sort();
+                        setAnswers((prev) => ({
+                          ...prev,
+                          [currentQuestion.id]: nextKeys.join(','),
+                        }));
+                      };
+
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={toggleComplexOption}
+                          className={`w-full flex items-start gap-3.5 rounded-xl border p-4 text-left transition-colors ${
+                            isSelected
+                              ? 'border-emerald-600 bg-emerald-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-800 hover:border-sky-400 hover:bg-sky-50/40'
+                          }`}
+                        >
+                          <span
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold font-mono-tabular ${
+                              isSelected
+                                ? 'bg-white text-emerald-700'
+                                : 'border border-slate-300 bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {isSelected ? <Check className="h-4 w-4 stroke-[3]" /> : visualLetter.toLowerCase()}
+                          </span>
+                          <div className="flex-1 space-y-2 pt-0.5">
+                            <MathRenderer text={opt.text} className={fontClass} />
+                            {opt.imageUrl && (
+                              <SafeImage
+                                src={opt.imageUrl}
+                                alt={`Gambar opsi ${visualLetter}`}
+                                className="max-h-40 rounded border border-slate-200 bg-white p-1"
+                              />
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : currentQuestion.type === 'matching' ? (
+                  (() => {
+                    const currentMap = parseMatchingMap(answers[currentQuestion.id]);
+                    const rightChoices = currentQuestion.matchOptions || [];
+
+                    const assignPair = (rightKey: string) => {
+                      const targetLeft =
+                        activeLeftKey ||
+                        currentQuestion.options.find((o) => !currentMap[o.key])?.key ||
+                        currentQuestion.options[0]?.key;
+                      if (!targetLeft) return;
+
+                      const nextMap = { ...currentMap, [targetLeft]: rightKey };
+                      setAnswers((prev) => ({
+                        ...prev,
+                        [currentQuestion.id]: JSON.stringify(nextMap),
+                      }));
+
+                      const nextUnmatched = currentQuestion.options.find(
+                        (o) => o.key !== targetLeft && !nextMap[o.key]
+                      );
+                      if (nextUnmatched) {
+                        setActiveLeftKey(nextUnmatched.key);
+                      }
+                    };
+
+                    const clearPair = (leftKey: string) => {
+                      const nextMap = { ...currentMap };
+                      delete nextMap[leftKey];
+                      const hasRemaining = Object.keys(nextMap).length > 0;
+                      setAnswers((prev) => ({
+                        ...prev,
+                        [currentQuestion.id]: hasRemaining ? JSON.stringify(nextMap) : '',
+                      }));
+                      setActiveLeftKey(leftKey);
+                    };
+
+                    return (
+                      <div className="space-y-3">
+                        <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-950">
+                          Menjodohkan: Klik pernyataan di kolom kiri, lalu klik pasangannya yang sesuai di kolom kanan.
+                        </div>
+                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                          <div className="space-y-2.5">
+                            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                              1. Pernyataan Kiri
+                            </div>
+                            {currentQuestion.options.map((leftOpt, leftIdx) => {
+                              const pairedText = currentMap[leftOpt.key];
+                              const isActive = activeLeftKey === leftOpt.key;
+                              return (
+                                <div
+                                  key={leftOpt.key}
+                                  onClick={() => setActiveLeftKey(leftOpt.key)}
+                                  role="button"
+                                  tabIndex={0}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      setActiveLeftKey(leftOpt.key);
+                                    }
+                                  }}
+                                  className={`cursor-pointer rounded-xl border p-3.5 transition-all ${
+                                    isActive
+                                      ? 'border-sky-600 bg-sky-50 ring-2 ring-sky-500/30'
+                                      : pairedText
+                                      ? 'border-emerald-300 bg-emerald-50/70'
+                                      : 'border-slate-200 bg-white hover:border-sky-300'
+                                  }`}
+                                >
+                                  <div className="flex items-start gap-2.5">
+                                    <span
+                                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold font-mono-tabular ${
+                                        isActive
+                                          ? 'bg-sky-700 text-white'
+                                          : pairedText
+                                          ? 'bg-emerald-700 text-white'
+                                          : 'bg-slate-200 text-slate-700'
+                                      }`}
+                                    >
+                                      {leftIdx + 1}
+                                    </span>
+                                    <div className="flex-1 min-w-0">
+                                      <MathRenderer text={leftOpt.text} className={fontClass} />
+                                      {pairedText && (
+                                        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs text-emerald-900">
+                                          <span className="inline-flex items-center gap-1.5 min-w-0 font-semibold">
+                                            <Link2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                                            <MathRenderer text={pairedText} className="truncate" />
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              clearPair(leftOpt.key);
+                                            }}
+                                            title="Hapus pasangan ini"
+                                            className="rounded p-0.5 text-rose-600 hover:bg-rose-50"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="space-y-2.5">
+                            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                              2. Pilihan Pasangan Kanan
+                            </div>
+                            {rightChoices.map((rightOpt) => {
+                              const usedByCount = Object.values(currentMap).filter((v) => v === rightOpt.key).length;
+                              const isPairedToActive = activeLeftKey ? currentMap[activeLeftKey] === rightOpt.key : false;
+                              return (
+                                <button
+                                  key={rightOpt.key}
+                                  type="button"
+                                  onClick={() => assignPair(rightOpt.key)}
+                                  className={`w-full flex items-center justify-between gap-3 rounded-xl border p-3.5 text-left transition-colors ${
+                                    isPairedToActive
+                                      ? 'border-emerald-600 bg-emerald-600 text-white'
+                                      : usedByCount > 0
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-950 hover:border-sky-500'
+                                      : 'border-slate-200 bg-white text-slate-800 hover:border-sky-500 hover:bg-sky-50/50'
+                                  }`}
+                                >
+                                  <MathRenderer text={rightOpt.text} className={fontClass} />
+                                  {usedByCount > 0 && (
+                                    <span
+                                      className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ${
+                                        isPairedToActive
+                                          ? 'bg-white text-emerald-700'
+                                          : 'bg-emerald-200 text-emerald-900'
+                                      }`}
+                                    >
+                                      Dipilih
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="space-y-3">
                     {currentQuestion.options.map((opt, optIdx) => {

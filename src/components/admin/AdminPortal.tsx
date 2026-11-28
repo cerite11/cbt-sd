@@ -5,8 +5,10 @@ import {
   BookOpen,
   CalendarClock,
   CheckCircle2,
+  Copy,
   Download,
   Edit3,
+  GraduationCap,
   KeyRound,
   LayoutDashboard,
   LockOpen,
@@ -27,6 +29,9 @@ import type {
   MonitoringEntry,
   Question,
   StudentProfile,
+  TeacherClassScope,
+  TeacherProfile,
+  TeacherRoleType,
 } from '../../types/cbt';
 import { apiFetch } from '../../utils/api';
 import { downloadCsv, parseCsv } from '../../utils/csv';
@@ -40,15 +45,28 @@ interface AdminPortalProps {
   onLogout: () => void;
 }
 
-type AdminSection = 'overview' | 'monitoring' | 'questions' | 'exams' | 'students' | 'results' | 'settings';
+type AdminSection = 'overview' | 'monitoring' | 'questions' | 'exams' | 'teachers' | 'students' | 'results' | 'settings';
 
 const CLASS_LEVELS: ClassLevel[] = ['Kelas 1', 'Kelas 2', 'Kelas 3', 'Kelas 4', 'Kelas 5', 'Kelas 6'];
+const TEACHER_ROLES: TeacherRoleType[] = ['Wali Kelas', 'Guru Mapel', 'Guru Kelas & Mapel'];
+const TEACHER_CLASS_SCOPES: TeacherClassScope[] = [...CLASS_LEVELS, 'Semua Kelas'];
+const TEACHERS_MIGRATION_SQL = `CREATE TABLE IF NOT EXISTS teachers (
+  id TEXT PRIMARY KEY,
+  nip TEXT NOT NULL DEFAULT '-',
+  name TEXT NOT NULL,
+  role_type TEXT NOT NULL DEFAULT 'Wali Kelas',
+  class_level TEXT NOT NULL DEFAULT 'Kelas 5',
+  subject TEXT NOT NULL DEFAULT 'Guru Kelas SD',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE teachers ENABLE ROW LEVEL SECURITY;`;
 
 export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalProps) {
   const [section, setSection] = useState<AdminSection>('overview');
   const [overview, setOverview] = useState({
     schoolName: auth.schoolName,
     storageMode: 'sqlite' as 'supabase' | 'sqlite',
+    totalTeachers: 0,
     totalStudents: 0,
     totalQuestions: 0,
     activeExams: 0,
@@ -56,6 +74,9 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
     lockedSessions: 0,
   });
 
+  const [teachers, setTeachers] = useState<TeacherProfile[]>([]);
+  const [teachersTableReady, setTeachersTableReady] = useState(true);
+  const [teacherFilterClass, setTeacherFilterClass] = useState<string>('ALL');
   const [students, setStudents] = useState<StudentProfile[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -70,6 +91,23 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
   const [examResults, setExamResults] = useState<{ exam: Exam; questions: Question[]; results: any[] } | null>(null);
   const [gradingRow, setGradingRow] = useState<any | null>(null);
   const [essayScoresDraft, setEssayScoresDraft] = useState<Record<string, number>>({});
+
+  // Teacher Modal
+  const [showTeacherModal, setShowTeacherModal] = useState(false);
+  const [editingTeacher, setEditingTeacher] = useState<TeacherProfile | null>(null);
+  const [teacherForm, setTeacherForm] = useState<{
+    nip: string;
+    name: string;
+    roleType: TeacherRoleType;
+    classLevel: TeacherClassScope;
+    subject: string;
+  }>({
+    nip: '',
+    name: '',
+    roleType: 'Wali Kelas',
+    classLevel: 'Kelas 5',
+    subject: 'Guru Kelas SD',
+  });
 
   // Student Modal
   const [showStudentModal, setShowStudentModal] = useState(false);
@@ -109,14 +147,17 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
 
   const loadAllBase = useCallback(async () => {
     try {
-      const [ov, stu, qs, ex] = await Promise.all([
+      const [ov, tch, stu, qs, ex] = await Promise.all([
         apiFetch<typeof overview>('/api/admin/overview', { token: auth.token }),
+        apiFetch<{ teachers: TeacherProfile[]; tableReady: boolean }>('/api/admin/teachers', { token: auth.token }),
         apiFetch<{ students: StudentProfile[] }>('/api/admin/students', { token: auth.token }),
         apiFetch<{ questions: Question[] }>('/api/admin/questions', { token: auth.token }),
         apiFetch<{ exams: Exam[] }>('/api/admin/exams', { token: auth.token }),
       ]);
       setOverview(ov);
       setSettingsSchoolName(ov.schoolName);
+      setTeachers(tch.teachers);
+      setTeachersTableReady(tch.tableReady);
       setStudents(stu.students);
       setQuestions(qs.questions);
       setExams(ex.exams);
@@ -174,6 +215,102 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
   }, [section, resultExamId, loadExamResults]);
 
   // --- Handlers ---
+  const findHomeroomForClass = (cls: ClassLevel): string => {
+    const exact = teachers.find(
+      (t) => t.classLevel === cls && (t.roleType === 'Wali Kelas' || t.roleType === 'Guru Kelas & Mapel')
+    );
+    if (exact) return exact.name;
+    const anyCls = teachers.find((t) => t.classLevel === cls);
+    return anyCls?.name || 'Guru Kelas SD';
+  };
+
+  const openCreateTeacherModal = () => {
+    setEditingTeacher(null);
+    setTeacherForm({
+      nip: '',
+      name: '',
+      roleType: 'Wali Kelas',
+      classLevel: 'Kelas 5',
+      subject: 'Guru Kelas SD',
+    });
+    setShowTeacherModal(true);
+  };
+
+  const openEditTeacherModal = (t: TeacherProfile) => {
+    setEditingTeacher(t);
+    setTeacherForm({
+      nip: t.nip === '-' ? '' : t.nip,
+      name: t.name,
+      roleType: t.roleType,
+      classLevel: t.classLevel,
+      subject: t.subject,
+    });
+    setShowTeacherModal(true);
+  };
+
+  const handleSaveTeacher = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      if (editingTeacher) {
+        await apiFetch(`/api/admin/teachers/${editingTeacher.id}`, {
+          method: 'PUT',
+          token: auth.token,
+          body: teacherForm,
+        });
+        showToast('Data Guru / Wali Kelas berhasil diperbarui.');
+      } else {
+        await apiFetch('/api/admin/teachers', {
+          method: 'POST',
+          token: auth.token,
+          body: teacherForm,
+        });
+        showToast('Guru / Wali Kelas baru berhasil ditambahkan.');
+      }
+      setShowTeacherModal(false);
+      setEditingTeacher(null);
+      loadAllBase();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal menyimpan data guru.');
+    }
+  };
+
+  const handleDeleteTeacher = async (id: string) => {
+    try {
+      await apiFetch(`/api/admin/teachers/${id}`, { method: 'DELETE', token: auth.token });
+      showToast('Data guru dihapus.');
+      loadAllBase();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal menghapus data guru.');
+    }
+  };
+
+  const handleImportTeachersCsv = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const rows = parseCsv(text);
+      const bodyRows = rows.slice(1).map((cols) => ({
+        nip: cols[0] || '-',
+        name: cols[1] || '',
+        roleType: cols[2] || 'Wali Kelas',
+        classLevel: cols[3] || 'Kelas 5',
+        subject: cols[4] || 'Guru Kelas SD',
+      }));
+      const res = await apiFetch<{ imported: number }>('/api/admin/teachers/import', {
+        method: 'POST',
+        token: auth.token,
+        body: { teachers: bodyRows },
+      });
+      showToast(`Berhasil mengimpor ${res.imported} data Guru / Wali Kelas.`);
+      loadAllBase();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengimpor data guru.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleAddStudent = async (e: FormEvent) => {
     e.preventDefault();
     try {
@@ -223,28 +360,57 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
     if (!file) return;
     const text = await file.text();
     const rows = parseCsv(text);
-    const items = rows.slice(1).map((cols) => ({
-      subject: cols[0] || 'Matematika',
-      classLevel: cols[1] || 'Kelas 5',
-      type: cols[2] === 'true_false' || cols[2] === 'essay' ? cols[2] : 'multiple_choice',
-      prompt: cols[3] || '',
-      options:
-        cols[2] === 'essay'
-          ? []
-          : cols[2] === 'true_false'
-          ? [
-              { key: 'A', text: 'Benar' },
-              { key: 'B', text: 'Salah' },
-            ]
-          : [
-              { key: 'A', text: cols[4] || '' },
-              { key: 'B', text: cols[5] || '' },
-              { key: 'C', text: cols[6] || '' },
-              { key: 'D', text: cols[7] || '' },
-            ].filter((o) => o.text !== ''),
-      correctAnswer: (cols[8] || 'A').toUpperCase(),
-      points: Number(cols[9]) || 10,
-    }));
+    const headerCells = (rows[0] || []).map((h) => h.trim().toLowerCase());
+    const hasOpsiECol = headerCells.includes('opsie') || headerCells.includes('opsi e');
+    const items = rows.slice(1).map((cols) => {
+      const rawType = (cols[2] || '').trim();
+      const type =
+        rawType === 'true_false' ||
+        rawType === 'essay' ||
+        rawType === 'complex_multiple_choice' ||
+        rawType === 'matching'
+          ? rawType
+          : 'multiple_choice';
+      const useElevenCols = hasOpsiECol || cols.length >= 11;
+      const answerColIdx = useElevenCols ? 9 : 8;
+      const pointsColIdx = useElevenCols ? 10 : 9;
+      const rawAnswer = (cols[answerColIdx] || 'A').trim();
+      const normalizedAnswer =
+        type === 'complex_multiple_choice'
+          ? rawAnswer
+              .split(/[;,]+/)
+              .map((s) => s.trim().toUpperCase())
+              .filter(Boolean)
+              .sort()
+              .join(',')
+          : type === 'matching'
+          ? rawAnswer
+          : rawAnswer.toUpperCase();
+
+      return {
+        subject: cols[0] || 'Matematika',
+        classLevel: cols[1] || 'Kelas 5',
+        type,
+        prompt: cols[3] || '',
+        options:
+          type === 'essay'
+            ? []
+            : type === 'true_false'
+            ? [
+                { key: 'A', text: 'Benar' },
+                { key: 'B', text: 'Salah' },
+              ]
+            : [
+                { key: 'A', text: cols[4] || '' },
+                { key: 'B', text: cols[5] || '' },
+                { key: 'C', text: cols[6] || '' },
+                { key: 'D', text: cols[7] || '' },
+                ...(useElevenCols ? [{ key: 'E', text: cols[8] || '' }] : []),
+              ].filter((o) => o.text !== ''),
+        correctAnswer: normalizedAnswer,
+        points: Number(cols[pointsColIdx]) || 10,
+      };
+    });
     const res = await apiFetch<{ imported: number }>('/api/admin/questions/import', {
       method: 'POST',
       token: auth.token,
@@ -357,7 +523,7 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
     setExamForm({
       title: '',
       subject: 'Matematika',
-      teacherName: 'Guru Kelas SD',
+      teacherName: findHomeroomForClass('Kelas 5'),
       classLevel: 'Kelas 5',
       durationMinutes: 45,
       maxViolations: 3,
@@ -395,6 +561,9 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
   const filteredQuestions =
     qFilterClass === 'ALL' ? questions : questions.filter((q) => q.classLevel === qFilterClass);
 
+  const filteredTeachers =
+    teacherFilterClass === 'ALL' ? teachers : teachers.filter((t) => t.classLevel === teacherFilterClass);
+
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
       {/* Top Bar */}
@@ -431,6 +600,7 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
             { id: 'monitoring', label: 'Live Monitoring', icon: Activity },
             { id: 'questions', label: 'Bank Soal SD', icon: BookOpen },
             { id: 'exams', label: 'Jadwal & Token', icon: CalendarClock },
+            { id: 'teachers', label: 'Guru & Wali Kelas', icon: GraduationCap },
             { id: 'students', label: 'Data Siswa SD', icon: Users },
             { id: 'results', label: 'Rekap & Nilai', icon: Award },
             { id: 'settings', label: 'Pengaturan Sekolah', icon: Settings },
@@ -460,11 +630,17 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
               <div>
                 <h1 className="font-display text-2xl font-bold text-slate-900">Ringkasan Sistem CBT SD</h1>
                 <p className="text-sm text-slate-600">
-                  Kelola bank soal, peserta kelas 1–6, token ujian, serta pantau kejujuran ujian secara real-time.
+                  Kelola guru &amp; wali kelas, bank soal, peserta kelas 1–6, token ujian, serta pantau kejujuran ujian secara real-time.
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-semibold text-slate-500">Guru &amp; Wali Kelas</div>
+                  <div className="mt-2 font-mono-tabular text-3xl font-extrabold text-indigo-700">
+                    {overview.totalTeachers}
+                  </div>
+                </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-5">
                   <div className="text-xs font-semibold text-slate-500">Total Siswa Terdaftar</div>
                   <div className="mt-2 font-mono-tabular text-3xl font-extrabold text-slate-900">
@@ -656,10 +832,11 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                     onClick={() =>
                       downloadCsv(
                         'template_bank_soal_sd.csv',
-                        ['Mapel', 'Kelas', 'Tipe', 'Pertanyaan', 'OpsiA', 'OpsiB', 'OpsiC', 'OpsiD', 'Kunci', 'Poin'],
+                        ['Mapel', 'Kelas', 'Tipe', 'Pertanyaan', 'OpsiA', 'OpsiB', 'OpsiC', 'OpsiD', 'OpsiE', 'Kunci', 'Poin'],
                         [
-                          ['Matematika', 'Kelas 5', 'multiple_choice', 'Hasil dari $12 \\times 5$ adalah ...', '50', '60', '70', '80', 'B', '10'],
-                          ['IPAS', 'Kelas 4', 'true_false', 'Tumbuhan hijau melakukan fotosintesis pada siang hari.', 'Benar', 'Salah', '', '', 'A', '10'],
+                          ['Matematika', 'Kelas 5', 'multiple_choice', 'Hasil dari $12 \\times 5$ adalah ...', '50', '60', '70', '80', '90', 'B', '10'],
+                          ['IPAS', 'Kelas 5', 'complex_multiple_choice', 'Pilih dua contoh sumber energi terbarukan:', 'Matahari', 'Batu bara', 'Angin', 'Minyak bumi', 'Gas alam', 'A,C', '10'],
+                          ['IPAS', 'Kelas 4', 'true_false', 'Tumbuhan hijau melakukan fotosintesis pada siang hari.', 'Benar', 'Salah', '', '', '', 'A', '10'],
                         ]
                       )
                     }
@@ -708,6 +885,10 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                         #{idx + 1} · {q.subject} · {q.classLevel} ·{' '}
                         {q.type === 'multiple_choice'
                           ? 'Pilihan Ganda'
+                          : q.type === 'complex_multiple_choice'
+                          ? 'Pilihan Ganda Kompleks'
+                          : q.type === 'matching'
+                          ? 'Menjodohkan'
                           : q.type === 'true_false'
                           ? 'Benar/Salah'
                           : 'Esai'}{' '}
@@ -742,23 +923,46 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                     )}
                     <MathRenderer text={q.prompt} isRtl={q.isRtl} className="text-sm font-medium text-slate-900" />
 
-                    {q.options.length > 0 && (
+                    {q.options.length > 0 && q.type === 'matching' ? (
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 text-xs">
                         {q.options.map((opt) => (
                           <div
                             key={opt.key}
-                            className={`rounded border px-3 py-1.5 flex items-center gap-2 ${
-                              q.correctAnswer === opt.key
-                                ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-900'
-                                : 'border-slate-200 bg-slate-50 text-slate-700'
-                            }`}
+                            className="rounded border border-emerald-200 bg-emerald-50/60 px-3 py-1.5 flex items-center gap-2 text-slate-800"
                           >
-                            <span className="font-mono-tabular font-bold">{opt.key}.</span>
+                            <span className="font-mono-tabular font-bold text-sky-700">{opt.key}.</span>
                             <MathRenderer text={opt.text} />
+                            <span className="text-emerald-700 font-bold">↔</span>
+                            <MathRenderer text={opt.matchText || '-'} className="font-semibold text-emerald-900" />
                           </div>
                         ))}
                       </div>
-                    )}
+                    ) : q.options.length > 0 ? (
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 text-xs">
+                        {q.options.map((opt) => {
+                          const isCorrect =
+                            q.type === 'complex_multiple_choice'
+                              ? (q.correctAnswer || '')
+                                  .split(',')
+                                  .map((k) => k.trim().toUpperCase())
+                                  .includes(opt.key.toUpperCase())
+                              : q.correctAnswer === opt.key;
+                          return (
+                            <div
+                              key={opt.key}
+                              className={`rounded border px-3 py-1.5 flex items-center gap-2 ${
+                                isCorrect
+                                  ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-900'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              <span className="font-mono-tabular font-bold">{opt.key}.</span>
+                              <MathRenderer text={opt.text} />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -849,6 +1053,146 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
             </div>
           )}
 
+          {section === 'teachers' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-slate-900">Data Guru &amp; Wali Kelas</h1>
+                  <p className="text-xs text-slate-500">
+                    Kelola nama Guru Kelas / Wali Kelas (Kelas 1–6) dan Guru Mapel agar otomatis terhubung ke jadwal ujian &amp; profil siswa.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCsv(
+                        'template_guru_wali_kelas_sd.csv',
+                        ['NIP/NUPTK', 'Nama Lengkap & Gelar', 'Jabatan', 'Kelas', 'Mata Pelajaran'],
+                        [
+                          ['198411222009022005', 'Ibu Sri Wahyuni, S.Pd.', 'Wali Kelas', 'Kelas 5', 'Guru Kelas 5'],
+                          ['198901152015031002', 'Bapak Rizky Pratama, S.Pd.', 'Guru Mapel', 'Semua Kelas', 'PJOK'],
+                        ]
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Template CSV
+                  </button>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                    <Upload className="h-3.5 w-3.5" />
+                    Impor CSV Guru
+                    <input type="file" accept=".csv,text/csv" onChange={handleImportTeachersCsv} className="hidden" />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={openCreateTeacherModal}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Tambah Guru / Wali Kelas
+                  </button>
+                </div>
+              </div>
+
+              {!teachersTableReady && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold">
+                      Tabel <code>teachers</code> belum dibuat di database Supabase Anda (saat ini menampilkan daftar bawaan).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(TEACHERS_MIGRATION_SQL);
+                        showToast('SQL Tabel Guru disalin! Tempel & Run di Supabase -> SQL Editor.');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Salin SQL Tabel Guru
+                    </button>
+                  </div>
+                  <p className="text-amber-900">
+                    Untuk menyimpan penambahan/perubahan Guru &amp; Wali Kelas secara permanen, buka <strong>Supabase → SQL Editor → New query</strong>, tempel query di atas, lalu klik <strong>Run</strong>.
+                  </p>
+                </div>
+              )}
+
+              {/* Filter Kelas */}
+              <div className="flex flex-wrap gap-1.5">
+                {['ALL', ...TEACHER_CLASS_SCOPES].map((cls) => (
+                  <button
+                    key={cls}
+                    type="button"
+                    onClick={() => setTeacherFilterClass(cls)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      teacherFilterClass === cls
+                        ? 'bg-sky-700 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {cls === 'ALL' ? 'Semua' : cls}
+                  </button>
+                ))}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3">NIP / NUPTK</th>
+                        <th className="px-4 py-3">Nama Guru / Wali Kelas</th>
+                        <th className="px-4 py-3">Jabatan</th>
+                        <th className="px-4 py-3">Kelas</th>
+                        <th className="px-4 py-3">Mata Pelajaran</th>
+                        <th className="px-4 py-3 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredTeachers.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                            Belum ada data Guru / Wali Kelas pada filter ini. Klik Tambah Guru / Wali Kelas.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredTeachers.map((t) => (
+                          <tr key={t.id} className="hover:bg-slate-50">
+                            <td className="px-4 py-3 font-mono-tabular text-xs text-slate-600">{t.nip || '-'}</td>
+                            <td className="px-4 py-3 font-semibold text-slate-900">{t.name}</td>
+                            <td className="px-4 py-3 text-xs font-semibold text-sky-700">{t.roleType}</td>
+                            <td className="px-4 py-3 text-slate-700">{t.classLevel}</td>
+                            <td className="px-4 py-3 text-slate-600 text-xs">{t.subject}</td>
+                            <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openEditTeacherModal(t)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteTeacher(t.id)}
+                                className="rounded border border-rose-200 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                              >
+                                Hapus
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
           {section === 'students' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -898,6 +1242,7 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                         <th className="px-4 py-3">NISN</th>
                         <th className="px-4 py-3">Nama Siswa</th>
                         <th className="px-4 py-3">Kelas</th>
+                        <th className="px-4 py-3">Wali Kelas</th>
                         <th className="px-4 py-3">Fase</th>
                         <th className="px-4 py-3 text-right">Aksi</th>
                       </tr>
@@ -908,6 +1253,9 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                           <td className="px-4 py-3 font-mono-tabular font-semibold text-slate-900">{s.nisn}</td>
                           <td className="px-4 py-3 text-slate-900">{s.name}</td>
                           <td className="px-4 py-3 text-slate-700">{s.classLevel}</td>
+                          <td className="px-4 py-3 text-xs text-slate-600">
+                            {s.homeroomTeacher || <span className="text-slate-400 italic">Belum diatur</span>}
+                          </td>
                           <td className="px-4 py-3 text-slate-500 text-xs">{s.faseGroup}</td>
                           <td className="px-4 py-3 text-right">
                             <button
@@ -1142,6 +1490,99 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
         </div>
       )}
 
+      {/* Add / Edit Teacher Modal */}
+      {showTeacherModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+          <form
+            onSubmit={handleSaveTeacher}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="font-display text-lg font-bold text-slate-900">
+                {editingTeacher ? 'Edit Guru / Wali Kelas' : 'Tambah Guru / Wali Kelas'}
+              </h3>
+              <button type="button" onClick={() => setShowTeacherModal(false)}>
+                <X className="h-5 w-5 text-slate-400" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Nama Lengkap &amp; Gelar</label>
+              <input
+                type="text"
+                required
+                value={teacherForm.name}
+                onChange={(e) => setTeacherForm({ ...teacherForm, name: e.target.value })}
+                placeholder="Contoh: Ibu Sri Wahyuni, S.Pd."
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">NIP / NUPTK (Opsional)</label>
+              <input
+                type="text"
+                value={teacherForm.nip}
+                onChange={(e) => setTeacherForm({ ...teacherForm, nip: e.target.value })}
+                placeholder="Contoh: 198411222009022005 atau -"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono-tabular"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Jabatan / Peran</label>
+                <select
+                  value={teacherForm.roleType}
+                  onChange={(e) => setTeacherForm({ ...teacherForm, roleType: e.target.value as TeacherRoleType })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  {TEACHER_ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Wali / Pengampu Kelas</label>
+                <select
+                  value={teacherForm.classLevel}
+                  onChange={(e) => setTeacherForm({ ...teacherForm, classLevel: e.target.value as TeacherClassScope })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  {TEACHER_CLASS_SCOPES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Mata Pelajaran Utama</label>
+              <input
+                type="text"
+                required
+                value={teacherForm.subject}
+                onChange={(e) => setTeacherForm({ ...teacherForm, subject: e.target.value })}
+                placeholder="Contoh: Tematik / Guru Kelas 5, Matematika, PJOK"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowTeacherModal(false)}
+                className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold"
+              >
+                Batal
+              </button>
+              <button type="submit" className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-bold text-white">
+                Simpan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Create / Edit Exam Modal */}
       {showExamModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
@@ -1181,12 +1622,31 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Guru Pengampu</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Guru Pengampu / Wali Kelas</label>
+                {teachers.length > 0 && (
+                  <select
+                    value={teachers.some((t) => t.name === examForm.teacherName) ? examForm.teacherName : '__CUSTOM__'}
+                    onChange={(e) => {
+                      if (e.target.value !== '__CUSTOM__') {
+                        setExamForm({ ...examForm, teacherName: e.target.value });
+                      }
+                    }}
+                    className="mb-1.5 w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700"
+                  >
+                    <option value="__CUSTOM__">-- Pilih dari Daftar Guru / ketik di bawah --</option>
+                    {teachers.map((t) => (
+                      <option key={t.id} value={t.name}>
+                        {t.name} ({t.roleType} · {t.classLevel})
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <input
                   type="text"
                   required
                   value={examForm.teacherName}
                   onChange={(e) => setExamForm({ ...examForm, teacherName: e.target.value })}
+                  placeholder="Ketik atau pilih nama guru pengampu"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
@@ -1194,7 +1654,14 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Target Kelas</label>
                 <select
                   value={examForm.classLevel}
-                  onChange={(e) => setExamForm({ ...examForm, classLevel: e.target.value as ClassLevel })}
+                  onChange={(e) => {
+                    const nextClass = e.target.value as ClassLevel;
+                    setExamForm((prev) => ({
+                      ...prev,
+                      classLevel: nextClass,
+                      teacherName: !editingExam ? findHomeroomForClass(nextClass) : prev.teacherName,
+                    }));
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 >
                   {CLASS_LEVELS.map((c) => (
@@ -1335,15 +1802,33 @@ export function AdminPortal({ auth, onSchoolNameChange, onLogout }: AdminPortalP
 
             <div className="space-y-3">
               {examResults.questions.map((q, idx) => {
-                const ans = gradingRow.answers?.[q.id] || '-';
+                const rawAns = gradingRow.answers?.[q.id] || '';
+                let formattedAnswer = rawAns || '-';
+                if (q.type === 'matching') {
+                  try {
+                    const parsed = JSON.parse(rawAns || '{}') as Record<string, string>;
+                    const entries = q.options.map((o) => `${o.key}: ${parsed[o.key] || '-'}`);
+                    formattedAnswer = entries.length > 0 ? entries.join(' | ') : '-';
+                  } catch {
+                    formattedAnswer = rawAns || '-';
+                  }
+                }
+                const headerTypeLabel =
+                  q.type === 'essay'
+                    ? 'Esai'
+                    : q.type === 'matching'
+                    ? `Menjodohkan (${q.options.map((o) => `${o.key}↔${o.matchText || '-'}`).join(' | ')})`
+                    : q.type === 'complex_multiple_choice'
+                    ? `PG Kompleks · Kunci: ${q.correctAnswer}`
+                    : `Kunci: ${q.correctAnswer}`;
                 return (
                   <div key={q.id} className="rounded-lg border border-slate-200 p-3.5 text-sm space-y-2">
                     <div className="text-xs font-semibold text-slate-500">
-                      Soal {idx + 1} · {q.type === 'essay' ? 'Esai' : `Kunci: ${q.correctAnswer}`} · Maks {q.points} Poin
+                      Soal {idx + 1} · {headerTypeLabel} · Maks {q.points} Poin
                     </div>
                     <MathRenderer text={q.prompt} isRtl={q.isRtl} className="font-medium text-slate-900" />
                     <div className="rounded bg-slate-50 px-3 py-2 text-xs text-slate-800">
-                      <strong>Jawaban Siswa:</strong> {ans}
+                      <strong>Jawaban Siswa:</strong> {formattedAnswer}
                     </div>
                     {q.type === 'essay' && (
                       <div className="flex items-center gap-2 pt-1">

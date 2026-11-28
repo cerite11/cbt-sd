@@ -2,8 +2,11 @@ import path from 'node:path';
 import express from 'express';
 import { app, ensureInitialized, store } from './server-app.ts';
 
-const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const PORT =
+  !IS_PROD || (process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT)
+    ? Number(process.env.DEFAULT_APP_PORT || 3000)
+    : Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
 
 async function startServer() {

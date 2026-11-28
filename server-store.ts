@@ -12,6 +12,16 @@ export interface AdminConfigRow {
   updated_at: string;
 }
 
+export interface TeacherRow {
+  id: string;
+  nip: string;
+  name: string;
+  role_type: string;
+  class_level: string;
+  subject: string;
+  created_at: string;
+}
+
 export interface StudentRow {
   id: string;
   nisn: string;
@@ -385,6 +395,65 @@ function buildSeedExams(nowDate: Date) {
   ];
 }
 
+function buildSeedTeachers(now: string): TeacherRow[] {
+  return [
+    {
+      id: 'tch-sd-1',
+      nip: '198604122010012004',
+      name: 'Ibu Dewi Lestari, S.Pd.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 1',
+      subject: 'Tematik / Guru Kelas 1',
+      created_at: now,
+    },
+    {
+      id: 'tch-sd-2',
+      nip: '198807192014022002',
+      name: 'Ibu Kartika Sari, S.Pd.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 2',
+      subject: 'Bahasa Indonesia & Matematika',
+      created_at: now,
+    },
+    {
+      id: 'tch-sd-3',
+      nip: '198509032011011007',
+      name: 'Bapak Hendra Wijaya, S.Pd.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 3',
+      subject: 'Matematika & IPAS',
+      created_at: now,
+    },
+    {
+      id: 'tch-sd-4',
+      nip: '199002152019032011',
+      name: 'Ibu Rina Kusuma, S.Pd.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 4',
+      subject: 'Tematik / Guru Kelas 4',
+      created_at: now,
+    },
+    {
+      id: 'tch-sd-5',
+      nip: '198411222009022005',
+      name: 'Ibu Sri Wahyuni, S.Pd.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 5',
+      subject: 'Matematika & IPAS Terpadu',
+      created_at: now,
+    },
+    {
+      id: 'tch-sd-6',
+      nip: '198305102008011009',
+      name: 'Bapak Ahmad Fauzi, S.Pd.SD.',
+      role_type: 'Wali Kelas',
+      class_level: 'Kelas 6',
+      subject: 'Guru Kelas 6 & Ujian Sekolah',
+      created_at: now,
+    },
+  ];
+}
+
 export interface CbtStore {
   mode: 'supabase' | 'sqlite';
   init(): Promise<void>;
@@ -392,6 +461,7 @@ export interface CbtStore {
   claimAdminSetup(pwHash: string, pinHash: string, schoolName: string, now: string): Promise<boolean>;
   updateSchoolSettings(schoolName: string, proctorPinHash: string | null, now: string): Promise<void>;
   getOverviewCounts(): Promise<{
+    totalTeachers: number;
     totalStudents: number;
     totalQuestions: number;
     activeExams: number;
@@ -399,6 +469,15 @@ export interface CbtStore {
     lockedSessions: number;
   }>;
   getActiveExamCountsByFase(): Promise<Map<string, number>>;
+  listTeachers(): Promise<{ teachers: TeacherRow[]; tableReady: boolean }>;
+  getTeacherById(id: string): Promise<TeacherRow | null>;
+  createTeacher(row: TeacherRow): Promise<void>;
+  importTeachers(rows: TeacherRow[]): Promise<number>;
+  updateTeacher(
+    id: string,
+    data: { nip: string; name: string; role_type: string; class_level: string; subject: string }
+  ): Promise<TeacherRow | null>;
+  deleteTeacher(id: string): Promise<void>;
   listStudents(): Promise<StudentRow[]>;
   getStudentById(id: string): Promise<StudentRow | null>;
   getStudentByNisn(nisn: string): Promise<StudentRow | null>;
@@ -539,6 +618,20 @@ class SupabaseStore implements CbtStore {
     }
   }
 
+  private isMissingTeachersTable(error: { code?: string; message?: string; status?: number } | null): boolean {
+    if (!error) return false;
+    const msg = error.message || '';
+    return (
+      error.code === '42P01' ||
+      error.code === 'PGRST205' ||
+      error.status === 404 ||
+      (!msg && !error.code) ||
+      /teachers.*does not exist/i.test(msg) ||
+      /Could not find the table.*teachers/i.test(msg) ||
+      /schema cache/i.test(msg)
+    );
+  }
+
   async init(): Promise<void> {
     // Ensure bucket exists (best-effort)
     try {
@@ -552,13 +645,26 @@ class SupabaseStore implements CbtStore {
 
     await this.getSchoolConfig();
 
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+
+    // Seed teachers if table already exists (never crash startup if table has not been created yet)
+    try {
+      const { count: tchCount, error: tchErr } = await this.client
+        .from('teachers')
+        .select('id', { count: 'exact' })
+        .limit(1);
+      if (!tchErr && (tchCount ?? 0) === 0) {
+        await this.client.from('teachers').insert(buildSeedTeachers(nowIso));
+      }
+    } catch {
+      // Ignore if teachers table does not exist yet in Supabase
+    }
+
     const { count: stuCount, error: stuErr } = await this.client
       .from('students')
       .select('id', { count: 'exact', head: true });
     this.assertNoErr(stuErr, 'students count');
-
-    const nowDate = new Date();
-    const nowIso = nowDate.toISOString();
 
     if ((stuCount ?? 0) === 0) {
       const { error } = await this.client.from('students').insert(buildSeedStudents(nowIso));
@@ -660,14 +766,17 @@ class SupabaseStore implements CbtStore {
   }
 
   async getOverviewCounts() {
-    const [stu, q, ex, actSess, lockSess] = await Promise.all([
+    const [tch, stu, q, ex, actSess, lockSess] = await Promise.all([
+      this.client.from('teachers').select('id', { count: 'exact' }).limit(1),
       this.client.from('students').select('id', { count: 'exact', head: true }),
       this.client.from('questions').select('id', { count: 'exact', head: true }),
       this.client.from('exams').select('id', { count: 'exact', head: true }).eq('is_active', true),
       this.client.from('sessions').select('id', { count: 'exact', head: true }).in('status', ['in_progress', 'locked']),
       this.client.from('sessions').select('id', { count: 'exact', head: true }).eq('status', 'locked'),
     ]);
+    const totalTeachers = tch.error ? buildSeedTeachers('').length : (tch.count ?? 0);
     return {
+      totalTeachers,
       totalStudents: stu.count ?? 0,
       totalQuestions: q.count ?? 0,
       activeExams: ex.count ?? 0,
@@ -684,6 +793,69 @@ class SupabaseStore implements CbtStore {
       map.set(row.fase_group, (map.get(row.fase_group) || 0) + 1);
     }
     return map;
+  }
+
+  async listTeachers(): Promise<{ teachers: TeacherRow[]; tableReady: boolean }> {
+    const { data, error } = await this.client
+      .from('teachers')
+      .select('*')
+      .order('class_level', { ascending: true })
+      .order('name', { ascending: true });
+    if (this.isMissingTeachersTable(error)) {
+      return { teachers: buildSeedTeachers(new Date().toISOString()), tableReady: false };
+    }
+    this.assertNoErr(error, 'list teachers');
+    return { teachers: (data || []) as TeacherRow[], tableReady: true };
+  }
+
+  async getTeacherById(id: string): Promise<TeacherRow | null> {
+    const { data, error } = await this.client.from('teachers').select('*').eq('id', id).maybeSingle();
+    if (this.isMissingTeachersTable(error)) return null;
+    this.assertNoErr(error, 'get teacher');
+    return (data as TeacherRow | null) ?? null;
+  }
+
+  async createTeacher(row: TeacherRow): Promise<void> {
+    const { error } = await this.client.from('teachers').insert(row);
+    if (this.isMissingTeachersTable(error)) {
+      throw new Error('Tabel "teachers" belum dibuat di Supabase. Jalankan SQL Tabel Guru di menu Data Guru & Wali Kelas terlebih dahulu.');
+    }
+    this.assertNoErr(error, 'create teacher');
+  }
+
+  async importTeachers(rows: TeacherRow[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const { error } = await this.client.from('teachers').insert(rows);
+    if (this.isMissingTeachersTable(error)) {
+      throw new Error('Tabel "teachers" belum dibuat di Supabase. Jalankan SQL Tabel Guru di menu Data Guru & Wali Kelas terlebih dahulu.');
+    }
+    this.assertNoErr(error, 'import teachers');
+    return rows.length;
+  }
+
+  async updateTeacher(
+    id: string,
+    data: { nip: string; name: string; role_type: string; class_level: string; subject: string }
+  ): Promise<TeacherRow | null> {
+    const { data: updated, error } = await this.client
+      .from('teachers')
+      .update(data)
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (this.isMissingTeachersTable(error)) {
+      throw new Error('Tabel "teachers" belum dibuat di Supabase. Jalankan SQL Tabel Guru di menu Data Guru & Wali Kelas terlebih dahulu.');
+    }
+    this.assertNoErr(error, 'update teacher');
+    return (updated as TeacherRow | null) ?? null;
+  }
+
+  async deleteTeacher(id: string): Promise<void> {
+    const { error } = await this.client.from('teachers').delete().eq('id', id);
+    if (this.isMissingTeachersTable(error)) {
+      throw new Error('Tabel "teachers" belum dibuat di Supabase. Jalankan SQL Tabel Guru di menu Data Guru & Wali Kelas terlebih dahulu.');
+    }
+    this.assertNoErr(error, 'delete teacher');
   }
 
   async listStudents(): Promise<StudentRow[]> {
@@ -1154,6 +1326,16 @@ class SqliteStore implements CbtStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS teachers (
+        id TEXT PRIMARY KEY,
+        nip TEXT NOT NULL DEFAULT '-',
+        name TEXT NOT NULL,
+        role_type TEXT NOT NULL DEFAULT 'Wali Kelas',
+        class_level TEXT NOT NULL DEFAULT 'Kelas 5',
+        subject TEXT NOT NULL DEFAULT 'Guru Kelas SD',
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS students (
         id TEXT PRIMARY KEY,
         nisn TEXT UNIQUE NOT NULL,
@@ -1231,6 +1413,19 @@ class SqliteStore implements CbtStore {
 
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
+
+    const tchCount = (this.db.prepare('SELECT COUNT(*) as c FROM teachers').get() as { c: number }).c;
+    if (tchCount === 0) {
+      const insertTeacher = this.db.prepare(
+        'INSERT INTO teachers (id, nip, name, role_type, class_level, subject, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      );
+      const txTch = this.db.transaction(() => {
+        for (const t of buildSeedTeachers(nowIso)) {
+          insertTeacher.run(t.id, t.nip, t.name, t.role_type, t.class_level, t.subject, t.created_at);
+        }
+      });
+      txTch();
+    }
 
     const stuCount = (this.db.prepare('SELECT COUNT(*) as c FROM students').get() as { c: number }).c;
     if (stuCount === 0) {
@@ -1341,6 +1536,7 @@ class SqliteStore implements CbtStore {
 
   async getOverviewCounts() {
     return {
+      totalTeachers: (this.db.prepare('SELECT COUNT(*) as c FROM teachers').get() as { c: number }).c,
       totalStudents: (this.db.prepare('SELECT COUNT(*) as c FROM students').get() as { c: number }).c,
       totalQuestions: (this.db.prepare('SELECT COUNT(*) as c FROM questions').get() as { c: number }).c,
       activeExams: (this.db.prepare('SELECT COUNT(*) as c FROM exams WHERE is_active = 1').get() as { c: number }).c,
@@ -1364,6 +1560,50 @@ class SqliteStore implements CbtStore {
       map.set(r.fase_group, (map.get(r.fase_group) || 0) + 1);
     }
     return map;
+  }
+
+  async listTeachers(): Promise<{ teachers: TeacherRow[]; tableReady: boolean }> {
+    const rows = this.db.prepare('SELECT * FROM teachers ORDER BY class_level, name').all() as TeacherRow[];
+    return { teachers: rows, tableReady: true };
+  }
+
+  async getTeacherById(id: string): Promise<TeacherRow | null> {
+    return (this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(id) as TeacherRow | undefined) ?? null;
+  }
+
+  async createTeacher(row: TeacherRow): Promise<void> {
+    this.db
+      .prepare(
+        'INSERT INTO teachers (id, nip, name, role_type, class_level, subject, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(row.id, row.nip, row.name, row.role_type, row.class_level, row.subject, row.created_at);
+  }
+
+  async importTeachers(rows: TeacherRow[]): Promise<number> {
+    const insert = this.db.prepare(
+      'INSERT INTO teachers (id, nip, name, role_type, class_level, subject, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    const tx = this.db.transaction(() => {
+      for (const t of rows) {
+        insert.run(t.id, t.nip, t.name, t.role_type, t.class_level, t.subject, t.created_at);
+      }
+    });
+    tx();
+    return rows.length;
+  }
+
+  async updateTeacher(
+    id: string,
+    data: { nip: string; name: string; role_type: string; class_level: string; subject: string }
+  ): Promise<TeacherRow | null> {
+    this.db
+      .prepare('UPDATE teachers SET nip = ?, name = ?, role_type = ?, class_level = ?, subject = ? WHERE id = ?')
+      .run(data.nip, data.name, data.role_type, data.class_level, data.subject, id);
+    return (this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(id) as TeacherRow | undefined) ?? null;
+  }
+
+  async deleteTeacher(id: string): Promise<void> {
+    this.db.prepare('DELETE FROM teachers WHERE id = ?').run(id);
   }
 
   async listStudents(): Promise<StudentRow[]> {

@@ -9,6 +9,16 @@ CREATE TABLE IF NOT EXISTS admin_config (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS teachers (
+  id TEXT PRIMARY KEY,
+  nip TEXT NOT NULL DEFAULT '-',
+  name TEXT NOT NULL,
+  role_type TEXT NOT NULL DEFAULT 'Wali Kelas',
+  class_level TEXT NOT NULL DEFAULT 'Kelas 5',
+  subject TEXT NOT NULL DEFAULT 'Guru Kelas SD',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS students (
   id TEXT PRIMARY KEY,
   nisn TEXT UNIQUE NOT NULL,
@@ -81,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_students_nisn ON students(nisn);
 
 -- Aktifkan RLS agar tabel hanya diakses oleh backend Express (service/secret key)
 ALTER TABLE admin_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE teachers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE exams ENABLE ROW LEVEL SECURITY;
